@@ -247,12 +247,18 @@ only.
   of a consensus outcome is GenLayer's own mechanism (validator
   rotation, and ultimately the network's dispute process), not
   something a single contract should re-implement.
-- **No buy time gate.** A cover for a past period can still be bought
-  — that is how the demo runs in Studio — so a farmer who already
-  knows it did not rain could buy drought cover after the fact. A
-  production deployment should refuse `buy_cover` once the period has
-  ended. This is a deliberate demo trade-off, called out in
-  `buy_cover`'s docstring and the README.
+- **Purchase-time guard on the funded path (added after reviewer
+  feedback).** `buy_cover` refuses any cover whose period has
+  already started (`now >= period_start`): once the period has
+  started the outcome is already partly observable, so buying then
+  would hand the buyer a free option on the underwriter's locked
+  payout. Retrospective demonstrations run on the separate
+  `demo_verdict` path instead — it runs the same leader/validator
+  consensus (`_run_settlement`) and returns errors under the same
+  taxonomy, but it creates no cover or policy, locks no GEN, and
+  moves no money, so it can never pay out. A funded triggered
+  settlement therefore needs a real period to elapse first; it is
+  proven end-to-end in the test suite, which controls the clock.
 - **No check that the returned dates match the period.** The contract
   trusts Open-Meteo to return the requested range. A hardening step
   would verify the returned `daily.time` list against the period's

@@ -657,8 +657,11 @@ class RainCover(gl.Contract):
         from, built deterministically from the coordinates and period.
         Coordinates are decimal strings (e.g. "12.000000") — GenVM's
         schema extractor rejects float parameters, so no float is
-        accepted here. The period may be in the past (for a demo) or
-        the future."""
+        accepted here. The period may be in the past or the future,
+        but a cover whose period has already started can never be
+        bought — buy_cover refuses it — so offer future periods for
+        real cover. Retrospective demonstrations use demo_verdict
+        instead; they move no funds."""
         underwriter = gl.message.sender_address
         value = gl.message.value
         latitude_micro = _parse_coord(latitude, "latitude")
@@ -704,14 +707,26 @@ class RainCover(gl.Contract):
     def buy_cover(self, cover_id: u256) -> dict:
         """Buy an open cover: the caller becomes the farmer, the premium
         is held in escrow in the contract. One policy per cover — a
-        cover is bought once. No time gate is placed on buying: a cover
-        for a past period can still be bought (that is how the demo in
-        demo/demo-policy.md runs in Studio), so a production deployment
-        that wants to forbid buying after the period ends should add
-        that check here. See README's honest limits."""
+        cover is bought once.
+
+        Purchase-time guard: the cover can only be bought BEFORE the
+        insured period starts (now < period_start). Once the period
+        has started, the weather outcome is already partly or fully
+        observable, so letting a buyer in then would hand them a free
+        option on the underwriter's locked payout — buy a drought
+        cover after a dry month you already watched, and the payout
+        is a certainty, not insurance. A cover for a past period can
+        therefore never be bought on this path; retrospective
+        demonstrations of the measurement use demo_verdict instead,
+        which moves no funds.
+        """
         cover = self._get_cover(cover_id)
         if cover.status != "open":
             raise gl.vm.UserError("cover is not open")
+        if self._now() >= cover.period_start:
+            raise gl.vm.UserError(
+                "cover period has already started; cover must be bought before the insured period starts"
+            )
         value = gl.message.value
         if value != cover.premium:
             raise gl.vm.UserError("attached value must equal the premium")
@@ -735,6 +750,87 @@ class RainCover(gl.Contract):
         self.covers[cover_id] = cover
         self.total_premiums_held_atto = self.total_premiums_held_atto + cover.premium
         return {"policy_id": policy_id, "status": "active"}
+
+    @gl.public.write
+    def demo_verdict(
+        self,
+        location_name: str,
+        latitude: str,
+        longitude: str,
+        peril: str,
+        threshold: u256,
+        period_start: u256,
+        period_end: u256,
+    ) -> dict:
+        """Retrospective demonstration ONLY: run the consensus
+        measurement for a period that has already ended, and return
+        the verdict.
+
+        This is the separate path for demonstrating the measurement
+        on historical weather data — e.g. the Kano January 2025
+        drought in demo/demo-policy.md. No cover or policy is
+        created, no GEN is locked or moved, and nothing is stored,
+        so it can never pay out: it cannot be used to buy a known
+        outcome. The funded path (buy_cover) refuses any cover whose
+        period has started, so a past period can only ever be
+        demonstrated here, never insured. The period must have ended
+        (period_end < now) so the archive data is complete; the same
+        leader/validator consensus as request_settlement runs, so the
+        verdict carries the same agreement guarantees. On a leader
+        failure the validators agree on, the normalized error is
+        returned (same taxonomy as request_settlement) instead of a
+        verdict.
+        """
+        latitude_micro = _parse_coord(latitude, "latitude")
+        longitude_micro = _parse_coord(longitude, "longitude")
+        if not location_name or not location_name.strip():
+            raise gl.vm.UserError("location_name must not be empty")
+        if peril not in PERILS:
+            raise gl.vm.UserError("peril must be one of drought, excess_rain, heat")
+        if threshold <= 0:
+            raise gl.vm.UserError("threshold must be greater than zero")
+        if period_end <= period_start:
+            raise gl.vm.UserError("period_end must be after period_start")
+        if self._now() <= period_end:
+            raise gl.vm.UserError(
+                "demonstration period has not ended yet; demo_verdict is for periods that already ended"
+            )
+        latitude_str = _format_coord(latitude_micro)
+        longitude_str = _format_coord(longitude_micro)
+        cover = Cover(
+            id=0,
+            underwriter=self.owner,
+            location_name=location_name,
+            latitude=latitude_str,
+            longitude=longitude_str,
+            peril=peril,
+            threshold=threshold,
+            period_start=period_start,
+            period_end=period_end,
+            payout_amount=0,
+            premium=0,
+            data_url=_archive_url(latitude_str, longitude_str, period_start, period_end),
+            status="demo",
+            created_at=self._now(),
+        )
+        try:
+            verdict_json = self._run_settlement(cover)
+        except Exception as e:
+            normalized = _handle_leader_error(e)
+            return {
+                "status": "error",
+                "error": normalized,
+                "data_url": cover.data_url,
+            }
+        verdict = _parse_verdict(verdict_json)
+        return {
+            "status": "verdict",
+            "measured_value": verdict["measured_value"],
+            "triggered": verdict["triggered"],
+            "cannot_verify": verdict["cannot_verify"],
+            "reasoning": verdict["reasoning"],
+            "data_url": cover.data_url,
+        }
 
     @gl.public.write
     def request_settlement(self, policy_id: u256) -> dict:

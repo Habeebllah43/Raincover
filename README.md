@@ -28,21 +28,32 @@ turn a weather record into a payout decision.
    period.
 2. **A farmer buys the cover** (`buy_cover`, payable with the premium):
    the premium is held in escrow in the contract. One policy per
-   cover.
-3. **Anyone calls `request_settlement`** once the period has ended.
+   cover. **Purchase-time guard:** a cover can only be bought
+   *before* its insured period starts. Once the period has started,
+   the outcome is already partly or fully observable, so buying then
+   would hand the buyer a free option on the underwriter's locked
+   payout. A cover for a past period can never be bought.
+3. **Retrospective demonstrations use a separate path**
+   (`demo_verdict`): it runs the same consensus measurement for a
+   period that has already ended and returns the verdict — but it
+   creates no cover or policy, locks no GEN, and moves no money, so
+   it can never pay out. That is how the Kano January 2025 drought
+   is still demonstrated (see `demo/demo-policy.md`) without
+   reopening the hole the guard closes.
+4. **Anyone calls `request_settlement`** once the period has ended.
    GenLayer's validators fetch the *real* weather data from the stored
    Open-Meteo URL, compute the measured value — total rainfall for
    drought / excess rain, hottest day for heat — and agree whether the
    trigger was hit. The verdict and measured value are stored
    on-chain. Up to 3 judgment attempts.
-4. **`settle` pays out deterministically from the stored verdict** —
+5. **`settle` pays out deterministically from the stored verdict** —
    no nondeterministic call at settlement time:
    - triggered → the payout goes to the **farmer**, the premium to the
      **underwriter**
    - not triggered → payout **plus** premium go to the **underwriter**
    - no verdict, or a `cannot_verify` verdict → settlement fails; the
      policy stays open for re-judgment or expiry
-5. **Policies that never get settled still end.** If a policy sits
+6. **Policies that never get settled still end.** If a policy sits
    `active` (no usable verdict) for more than 3 days past the period
    end, anyone may call `expire_policy`: the premium is refunded to
    the farmer and the payout is released to the underwriter. This is
@@ -50,7 +61,7 @@ turn a weather record into a payout decision.
    building DeliveryEscrow: a failed consensus writes nothing
    on-chain, so an attempt-based escape can never fire when consensus
    itself fails. The escape has to be time-based. See `CONSENSUS.md`.
-6. **The underwriter can cancel an unsold cover** (`cancel_cover`)
+7. **The underwriter can cancel an unsold cover** (`cancel_cover`)
    and get the locked payout back.
 
 ## Why it needs GenLayer consensus
@@ -154,7 +165,7 @@ why a measurement that straddles the threshold still fails consensus:
 
 ## Worked example
 
-**Cover** (underwriter locks 5 GEN, premium 1 GEN):
+**Retrospective demonstration** (no funds move — `demo_verdict`):
 
 > Kano, Nigeria — drought, threshold 10.00 mm, period 1–31 January
 > 2025. Data URL:
@@ -166,19 +177,34 @@ one of the 31 days.
 
 **Expected verdict:** `{"measured_value": 0, "triggered": true,
 "cannot_verify": false}` — 0.00 < 10.00, so the drought trigger hit.
-**Settlement:** the farmer receives the **5 GEN** payout and the
-underwriter receives the **1 GEN** premium.
+`demo_verdict` returns that verdict and creates nothing: no cover,
+no policy, no payout. The same call on the funded path is impossible
+— `buy_cover` refuses any cover whose period has already started,
+so this period can only ever be demonstrated, never insured.
 
 **A second verified case** (same file): Kano, April 2025, heat,
 threshold 40.00 °C — the hottest day was **41.4 °C** (24 April), so
 that trigger hit too.
 
+**The funded flow** (real money, future period): an underwriter
+creates a cover for a period starting in the future and locks the
+5 GEN payout; a farmer buys it *before* the period starts, paying
+the 1 GEN premium; after the period ends, `request_settlement` runs
+consensus on the archive data and `settle` pays out — triggered:
+farmer 5 GEN, underwriter 1 GEN premium; not triggered: underwriter
+6 GEN. The full funded lifecycle (including the triggered payout)
+is proven end-to-end in the test suite (`tests/test_rain_cover.py`,
+which controls the clock); in Studio a funded settlement needs a
+real period to elapse first, so the live Studio run proves the
+guard, the buy, and the demonstration verdict instead — see
+`DEPLOY.md`.
+
 ## Files
 
 | File | What it is |
 |---|---|
-| `contracts/rain_cover.py` | The contract (937 lines) |
-| `tests/test_rain_cover.py` | 131 pytest tests (see below) |
+| `contracts/rain_cover.py` | The contract (1050+ lines) |
+| `tests/test_rain_cover.py` | 143 pytest tests (see below) |
 | `tests/conftest.py` | Minimal fake `genlayer` module (stub) |
 | `demo/demo-policy.md` | The Kano drought policy, with real verified data |
 | `CONSENSUS.md` | Equivalence design in depth |
@@ -205,7 +231,7 @@ straddle) and payout calls, which are recorded by patching
 ```sh
 pip install -r requirements.txt
 python3 -m pytest tests/ -q
-# 131 passed
+# 143 passed
 ```
 
 Coverage: coordinate/date/URL formatting (including negative
@@ -217,16 +243,22 @@ input), agreement rules (±10% / ±2.00 tolerance boundaries,
 triggered-exact, cannot_verify rules, reasoning ignored), error
 taxonomy, creation guards (period order, zero amounts, bad peril,
 out-of-range and NaN coordinates, empty location, wrong attached
-value), buy rules (wrong premium, double buy, cancelled cover),
-settlement paths (triggered / not triggered / cannot_verify / fetch
-failure ×3 → exhausted / consensus disagreement / tolerance agree and
-disagree / trigger straddle / validator fetch failure / before period
-end), settlement tiers and the premium split, the 3-day
-`expire_policy` (before / at / after the boundary, settled and judged
-policies refused, after 3 failed attempts), cancel rules
-(owner-only, sold, twice), pagination, stats, and four full
-lifecycles (Kano January 2025 drought, Kano April 2025 heat,
-excess-rain not triggered, expire after no consensus).
+value), buy rules (wrong premium, double buy, cancelled cover, and
+the purchase-time guard: past period, mid-period, exactly at
+period start, and one second before start), the separate
+`demo_verdict` path (Kano January 2025 drought and April 2025 heat
+verdicts, ended-period requirement, bad inputs, fetch failure, and
+proof it creates nothing and moves no money — including the case
+where the funded buy is refused and the demo still measures the
+same period), settlement paths (triggered / not triggered /
+cannot_verify / fetch failure ×3 → exhausted / consensus
+disagreement / tolerance agree and disagree / trigger straddle /
+validator fetch failure / before period end), settlement tiers and
+the premium split, the 3-day `expire_policy` (before / at / after
+the boundary, settled and judged policies refused, after 3 failed
+attempts), cancel rules (owner-only, sold, twice), pagination,
+stats, and full lifecycles (funded excess-rain not triggered, and
+expire after no consensus).
 
 ## Linting
 
@@ -275,13 +307,22 @@ contracts category.
   tolerance exists — but a large revision after settlement cannot be
   undone, and settlement is final. A cover whose period is in the
   far past is settled on the archive as it stands at settlement time.
-- **No buy time gate.** A cover for a past period can still be bought
-  — that is how the demo runs in Studio — so a farmer who already
-  knows it did not rain could buy drought cover after the fact. A
-  production deployment should refuse `buy_cover` once the period
-  has ended (or price the premium from the same data). This is a
-  deliberate demo trade-off, not an oversight; it is called out in
-  `buy_cover`'s docstring.
+- **Purchase-time guard (added after reviewer feedback).**
+  `buy_cover` refuses any cover whose period has already started
+  (`now >= period_start`), so a buyer can no longer wait for a known
+  triggering outcome and take the underwriter's locked payout. The
+  guard is tested at the boundaries (past period, mid-period, exactly
+  at period start, one second before start). Retrospective
+  demonstrations live on the separate `demo_verdict` path, which
+  creates nothing and moves no money.
+- **A funded triggered settlement cannot be shown live in a single
+  Studio session.** The guard means a funded settlement needs a real
+  period to elapse first — a period whose data exists has already
+  started, so it cannot be bought. The funded lifecycle, including
+  the triggered payout, is proven end-to-end in the test suite
+  (which controls the clock); the live Studio run proves the guard,
+  the buy, and the demonstration verdict. Do not "fix" this by
+  weakening the guard for a demo.
 - **No appeal flow in the contract itself.** A settled verdict is
   final as far as this contract is concerned. Disagreement is handled
   by GenLayer's consensus: validators that disagree force re-execution

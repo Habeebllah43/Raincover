@@ -198,9 +198,10 @@ FARMER = "0x3333333333333333333333333333333333333333"
 FARMER2 = "0x4444444444444444444444444444444444444444"
 NOW = 1_800_000_000  # fixed "now" for deterministic deadline tests
 # NOW is 2027-01-15T08:00:00Z. The demo cover below uses a 30-day period
-# ending yesterday, so settlement can run immediately.
-PERIOD_START = NOW - 30 * 86_400
-PERIOD_END = NOW - 86_400
+# starting tomorrow, so it can be bought now (the purchase-time guard
+# requires now < period_start) and settled once time moves past the end.
+PERIOD_START = NOW + 86_400
+PERIOD_END = NOW + 30 * 86_400
 
 ONE_GEN = 10**18
 
@@ -287,7 +288,7 @@ def contract(gl):
 @pytest.fixture
 def cover(contract, gl):
     """An open drought cover from UNDERWRITER: Kano, Nigeria, 30-day
-    period ending yesterday, payout 5 GEN, premium 1 GEN, threshold
+    period starting tomorrow, payout 5 GEN, premium 1 GEN, threshold
     10.00 mm (1000 hundredths)."""
     gl.message.sender_address = UNDERWRITER
     gl.message.value = 5 * ONE_GEN
@@ -308,11 +309,18 @@ def cover(contract, gl):
 
 @pytest.fixture
 def policy(contract, gl, cover):
-    """An active policy: FARMER bought `cover` for its 1 GEN premium."""
+    """An active policy: FARMER bought `cover` for its 1 GEN premium.
+
+    The buy happens at NOW, before the cover's period starts (the
+    purchase-time guard requires that), and the clock is then moved to
+    just past the period end so settlement can run immediately — the
+    same shape as the real flow, where time passes between buying and
+    settling."""
     gl.message.sender_address = FARMER
     gl.message.value = 1 * ONE_GEN
     policy_id = contract.buy_cover(cover)["policy_id"]
     gl.message.value = 0
+    set_now(PERIOD_END + 1)
     return policy_id
 
 

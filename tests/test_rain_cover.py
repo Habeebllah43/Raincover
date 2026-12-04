@@ -576,7 +576,7 @@ def test_create_cover_happy_path(contract, gl):
     assert cover["status"] == "open"
     assert cover["data_url"] == (
         "https://archive-api.open-meteo.com/v1/archive?latitude=12.000000"
-        "&longitude=8.520000&start_date=2026-12-16&end_date=2027-01-14"
+        "&longitude=8.520000&start_date=2027-01-16&end_date=2027-02-14"
         "&daily=precipitation_sum,temperature_2m_max&timezone=UTC"
     )
 
@@ -736,6 +736,82 @@ def test_buy_cover_policy_ids_increment(contract, gl):
     assert second == 2
     assert contract.get_stats()["total_policies"] == 2
     assert contract.get_stats()["total_premiums_held_atto"] == 2 * ONE_GEN
+
+
+# ---------------------------------------------------------------------------
+# buy_cover: the purchase-time guard
+#
+# A cover can only be bought before its insured period starts. Once
+# the period has started the outcome is already partly or fully
+# observable, so a buyer could wait for a known trigger and take the
+# underwriter's locked payout for certain. The guard closes that
+# free option; retrospective demonstrations use demo_verdict instead.
+# ---------------------------------------------------------------------------
+
+def test_buy_cover_past_period_rejected(contract, gl):
+    """The reviewer's case: a cover for a period that already ended
+    cannot be bought at all."""
+    cover_id = _make_cover(
+        contract, gl, start=NOW - 30 * 86_400, end=NOW - 86_400
+    )
+    with pytest.raises(UserError, match="period has already started"):
+        _make_policy(contract, gl, cover_id)
+    assert contract.get_cover(cover_id)["status"] == "open"
+    assert contract.get_stats()["total_policies"] == 0
+    assert contract.get_stats()["total_premiums_held_atto"] == 0
+
+
+def test_buy_cover_mid_period_rejected(contract, gl):
+    """The period has started but not ended — part of the outcome is
+    already observed — so buying is still refused."""
+    cover_id = _make_cover(
+        contract, gl, start=NOW - 86_400, end=NOW + 30 * 86_400
+    )
+    with pytest.raises(UserError, match="period has already started"):
+        _make_policy(contract, gl, cover_id)
+
+
+def test_buy_cover_at_period_start_rejected(contract, gl):
+    """Boundary: at the exact second the period starts, it has
+    started — buying is refused."""
+    cover_id = _make_cover(
+        contract, gl, start=NOW, end=NOW + 30 * 86_400
+    )
+    with pytest.raises(UserError, match="period has already started"):
+        _make_policy(contract, gl, cover_id)
+
+
+def test_buy_cover_one_second_before_start_allowed(contract, gl):
+    """Boundary: one second before the period starts, buying works."""
+    cover_id = _make_cover(
+        contract, gl, start=NOW + 86_400, end=NOW + 30 * 86_400
+    )
+    set_now(NOW + 86_400 - 1)
+    policy_id = _make_policy(contract, gl, cover_id)
+    assert contract.get_policy(policy_id)["status"] == "active"
+
+
+def test_buy_cover_past_period_rejected_but_demo_allowed(contract, gl, monkeypatch):
+    """The split the reviewer asked for, on one period: the funded
+    path refuses a past-period cover, while the demonstration path
+    still measures it — with no money moving either way."""
+    calls = record_transfers(monkeypatch)
+    cover_id = _make_cover(
+        contract, gl, start=1735689600, end=1738367999
+    )
+    with pytest.raises(UserError, match="period has already started"):
+        _make_policy(contract, gl, cover_id)
+    stub_settlement(gl, weather_json(precip=[0.0] * 31))
+    result = contract.demo_verdict(
+        "Kano, Nigeria", "12.0", "8.52", "drought", 1000,
+        1735689600, 1738367999,
+    )
+    assert result["status"] == "verdict"
+    assert result["triggered"] is True
+    assert result["measured_value"] == 0
+    assert calls == []
+    assert contract.get_stats()["total_covers"] == 1
+    assert contract.get_stats()["total_policies"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -970,14 +1046,14 @@ def test_settle_not_found(contract, gl):
 # ---------------------------------------------------------------------------
 
 def test_expire_before_window(contract, gl, policy):
-    set_now(NOW + 172800)  # exactly period_end + 3 days: still too early
+    set_now(PERIOD_END + 259200)  # exactly period_end + 3 days: still too early
     with pytest.raises(UserError, match="not yet expirable"):
         contract.expire_policy(policy)
 
 
 def test_expire_after_window(contract, gl, policy, monkeypatch):
     calls = record_transfers(monkeypatch)
-    set_now(NOW + 172801)
+    set_now(PERIOD_END + 259201)
     result = contract.expire_policy(policy)
     assert result["status"] == "expired"
     assert result["refunded_premium_atto"] == ONE_GEN
@@ -992,7 +1068,7 @@ def test_expire_settled_policy(contract, gl, policy):
     stub_settlement(gl, weather_json(precip=[0.0, 0.0, 0.0]))
     contract.request_settlement(policy)
     contract.settle(policy)
-    set_now(NOW + 172801)
+    set_now(PERIOD_END + 259201)
     with pytest.raises(UserError, match="is 'settled'"):
         contract.expire_policy(policy)
 
@@ -1002,7 +1078,7 @@ def test_expire_judged_policy_refused(contract, gl, policy):
     # destroy a consensus verdict and could steal a farmer's payout.
     stub_settlement(gl, weather_json(precip=[0.0, 0.0, 0.0]))
     contract.request_settlement(policy)
-    set_now(NOW + 172801)
+    set_now(PERIOD_END + 259201)
     with pytest.raises(UserError, match="is 'judged'"):
         contract.expire_policy(policy)
 
@@ -1021,7 +1097,7 @@ def test_expire_after_three_failed_attempts(contract, gl, policy, monkeypatch):
     )
     for _ in range(3):
         contract.request_settlement(policy)
-    set_now(NOW + 172801)
+    set_now(PERIOD_END + 259201)
     result = contract.expire_policy(policy)
     assert result["status"] == "expired"
     assert calls == [(FARMER, ONE_GEN), (UNDERWRITER, 5 * ONE_GEN)]
@@ -1139,56 +1215,126 @@ def test_get_stats_empty(contract, gl):
 # Full lifecycles
 # ---------------------------------------------------------------------------
 
-def test_lifecycle_kano_january_2025_drought(contract, gl, monkeypatch):
-    """The demo policy: Kano, January 2025, 0.00 mm of rain all month.
-    Threshold 10.00 mm -> triggered -> farmer is paid."""
+# ---------------------------------------------------------------------------
+# demo_verdict (retrospective demonstration path)
+#
+# Past periods can no longer be bought on the funded path, so the Kano
+# demonstrations run here: same consensus measurement, no cover or
+# policy created, no GEN moved.
+# ---------------------------------------------------------------------------
+
+def test_demo_verdict_kano_january_2025_drought(contract, gl, monkeypatch):
+    """The retrospective demo: Kano, January 2025, 0.00 mm of rain all
+    month. Threshold 10.00 mm -> triggered. Runs on the demonstration
+    path (demo_verdict), which creates nothing and moves no money —
+    the funded path can no longer buy this period at all."""
     calls = record_transfers(monkeypatch)
-    cover_id = _make_cover(
-        contract, gl,
-        location="Kano, Nigeria", lat="12.0", lon="8.52",
-        peril="drought", threshold=1000,
-        start=1735689600, end=1738367999,
+    stub_settlement(gl, weather_json(precip=[0.0] * 31))
+    result = contract.demo_verdict(
+        "Kano, Nigeria", "12.0", "8.52", "drought", 1000,
+        1735689600, 1738367999,
     )
-    cover = contract.get_cover(cover_id)
-    assert cover["data_url"] == (
+    assert result["status"] == "verdict"
+    assert result["triggered"] is True
+    assert result["measured_value"] == 0
+    assert result["cannot_verify"] is False
+    assert result["data_url"] == (
         "https://archive-api.open-meteo.com/v1/archive?latitude=12.000000"
         "&longitude=8.520000&start_date=2025-01-01&end_date=2025-01-31"
         "&daily=precipitation_sum,temperature_2m_max&timezone=UTC"
     )
-    policy_id = _make_policy(contract, gl, cover_id)
-    stub_settlement(gl, weather_json(precip=[0.0] * 31))
-    result = contract.request_settlement(policy_id)
-    assert result["triggered"] is True
-    assert result["measured_value"] == 0
-    settled = contract.settle(policy_id)
-    assert settled["paid_farmer_atto"] == 5 * ONE_GEN
-    assert settled["paid_underwriter_atto"] == ONE_GEN
-    assert calls == [(FARMER, 5 * ONE_GEN), (UNDERWRITER, ONE_GEN)]
+    assert calls == []
+    assert contract.get_stats() == {
+        "total_covers": 0,
+        "total_policies": 0,
+        "active_policies": 0,
+        "total_paid_out_atto": 0,
+        "total_premiums_held_atto": 0,
+    }
 
 
-def test_lifecycle_kano_april_2025_heat(contract, gl, monkeypatch):
-    """Second verified case: Kano, April 2025, hottest day 41.4 C.
-    Threshold 40.00 C -> triggered -> farmer is paid."""
+def test_demo_verdict_kano_april_2025_heat(contract, gl, monkeypatch):
+    """Second verified case, on the demonstration path: Kano, April
+    2025, hottest day 41.4 C. Threshold 40.00 C -> triggered."""
     calls = record_transfers(monkeypatch)
     april_temps = [
         37.2, 36.6, 37.8, 38.2, 38.4, 39.2, 40.6, 40.8, 38.8, 39.3,
         38.4, 37.7, 37.2, 37.9, 39.2, 39.7, 39.3, 39.8, 39.7, 39.7,
         39.9, 40.5, 40.3, 41.4, 40.4, 39.1, 40.5, 40.1, 39.7, 41.0,
     ]
-    cover_id = _make_cover(
-        contract, gl,
-        location="Kano, Nigeria", lat="12.0", lon="8.52",
-        peril="heat", threshold=4000,
-        start=1743465600, end=1746057599,
-    )
-    policy_id = _make_policy(contract, gl, cover_id)
     stub_settlement(gl, weather_json(precip=[0.0] * 30, temps=april_temps))
-    result = contract.request_settlement(policy_id)
+    result = contract.demo_verdict(
+        "Kano, Nigeria", "12.0", "8.52", "heat", 4000,
+        1743465600, 1746057599,
+    )
+    assert result["status"] == "verdict"
     assert result["triggered"] is True
     assert result["measured_value"] == 4140
-    settled = contract.settle(policy_id)
-    assert settled["paid_farmer_atto"] == 5 * ONE_GEN
-    assert calls == [(FARMER, 5 * ONE_GEN), (UNDERWRITER, ONE_GEN)]
+    assert calls == []
+    assert contract.get_stats()["total_covers"] == 0
+
+
+def test_demo_verdict_requires_ended_period(contract, gl):
+    """demo_verdict is retrospective only: a period that has not ended
+    yet cannot be demonstrated."""
+    with pytest.raises(UserError, match="demonstration period has not ended"):
+        contract.demo_verdict(
+            "Kano, Nigeria", "12.0", "8.52", "drought", 1000,
+            NOW + 86_400, NOW + 30 * 86_400,
+        )
+    with pytest.raises(UserError, match="demonstration period has not ended"):
+        contract.demo_verdict(
+            "Kano, Nigeria", "12.0", "8.52", "drought", 1000,
+            NOW - 86_400, NOW + 86_400,
+        )
+
+
+def test_demo_verdict_rejects_bad_inputs(contract, gl):
+    with pytest.raises(UserError, match="peril must be one of"):
+        contract.demo_verdict(
+            "Kano, Nigeria", "12.0", "8.52", "flood", 1000,
+            1735689600, 1738367999,
+        )
+    with pytest.raises(UserError, match="period_end must be after"):
+        contract.demo_verdict(
+            "Kano, Nigeria", "12.0", "8.52", "drought", 1000,
+            1738367999, 1735689600,
+        )
+    with pytest.raises(UserError, match="threshold must be greater"):
+        contract.demo_verdict(
+            "Kano, Nigeria", "12.0", "8.52", "drought", 0,
+            1735689600, 1738367999,
+        )
+    with pytest.raises(UserError, match="location_name must not be empty"):
+        contract.demo_verdict(
+            "", "12.0", "8.52", "drought", 1000,
+            1735689600, 1738367999,
+        )
+    with pytest.raises(UserError, match="latitude must be a number"):
+        contract.demo_verdict(
+            "Kano, Nigeria", "nan", "8.52", "drought", 1000,
+            1735689600, 1738367999,
+        )
+
+
+def test_demo_verdict_fetch_failure_returns_error(contract, gl, monkeypatch):
+    """A failed fetch on the demo path returns the normalized error
+    (same taxonomy as request_settlement) and stores nothing."""
+    calls = record_transfers(monkeypatch)
+    gl.nondet.web.render = staticmethod(
+        lambda url, mode="text": (_ for _ in ()).throw(
+            RuntimeError("connection timed out")
+        )
+    )
+    result = contract.demo_verdict(
+        "Kano, Nigeria", "12.0", "8.52", "drought", 1000,
+        1735689600, 1738367999,
+    )
+    assert result["status"] == "error"
+    assert "[TRANSIENT]" in result["error"]
+    assert calls == []
+    assert contract.get_stats()["total_covers"] == 0
+    assert contract.get_stats()["total_policies"] == 0
 
 
 def test_lifecycle_excess_rain_not_triggered(contract, gl, monkeypatch):
@@ -1199,6 +1345,7 @@ def test_lifecycle_excess_rain_not_triggered(contract, gl, monkeypatch):
         contract, gl, peril="excess_rain", threshold=1000,
     )
     policy_id = _make_policy(contract, gl, cover_id)
+    set_now(PERIOD_END + 1)
     stub_settlement(gl, weather_json(precip=[2.0, 3.0]))
     result = contract.request_settlement(policy_id)
     assert result["triggered"] is False
@@ -1222,7 +1369,7 @@ def test_lifecycle_expire_after_no_consensus(contract, gl, policy, monkeypatch):
     for _ in range(3):
         contract.request_settlement(policy)
     assert contract.get_policy(policy)["status"] == "active"
-    set_now(NOW + 172801)
+    set_now(PERIOD_END + 259201)
     result = contract.expire_policy(policy)
     assert result["status"] == "expired"
     assert calls == [(FARMER, ONE_GEN), (UNDERWRITER, 5 * ONE_GEN)]
